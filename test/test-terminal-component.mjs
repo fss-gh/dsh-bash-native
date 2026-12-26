@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import LocalSandboxProvider from "@deepseek-ai/dsh-sandbox-local";
 import SandboxPolicy from "@deepseek-ai/dsh-sandbox-policy";
+import PersistedSessionDataService from "@deepseek-ai/dsh-session-data-persisted";
 import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import LocalSubprocessRuntime from "@deepseek-ai/dsh-subprocess-local";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
@@ -36,6 +37,23 @@ function pass(name) {
 const settle = (ms = 400) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * Minimal working-directory service for compositions that never open a Terminal through it.
+ *
+ * The shipped terminal backend and terminal tool inject `ctx.workingDirectory`; the real provider also
+ * needs a filesystem service, which these composition checks do not exercise.
+ */
+const WorkingDirectory = {
+  name: "test-working-directory",
+  apply(scoped) {
+    scoped.provide("workingDirectory", {
+      ensure: async () => process.cwd(),
+      get: () => process.cwd(),
+      host: () => undefined,
+    });
+  },
+};
+
+/**
  * Mount the component on a host plane that carries only a tool runtime.
  *
  * Everything else the children need (`sandboxPolicy`, `subprocess`, `workingDirectory`) is inherited
@@ -49,12 +67,14 @@ async function compose() {
   // The host plane this component is written against: the prompt service the tool runtime injects, and
   // the three services the PTY backend injects that a real deployment keeps on the root plane. Nothing
   // the component owns is provided here.
+  ctx.plugin(PersistedSessionDataService);
+  ctx.plugin(SessionProjectionRegistry);
+  ctx.plugin(WorkingDirectory);
   ctx.plugin(SystemPrompt);
   ctx.plugin(ToolRuntime);
   ctx.plugin(LocalSubprocessRuntime);
   ctx.plugin(LocalSandboxProvider, { workspaceRoot: process.cwd() });
   ctx.plugin(SandboxPolicy, { mode: "workspace-write", workspaceRoot: process.cwd() });
-  ctx.plugin(SessionProjectionRegistry);
   await settle();
 
   const tools = ctx.get("tools");
@@ -86,8 +106,12 @@ async function compose() {
 // Decide the mode and the sidebar shell profile without a controller or a PTY. These are the parts a
 // Web/Desktop composition exercises; the mount below covers the fallback this checkout can run.
 {
-  assert.deepEqual(component.inject, ["subprocess"], "the component waits for the subprocess provider instead of racing its activation");
-  pass("the component declares the subprocess dependency the desktop bridge installs on");
+  assert.deepEqual(
+    component.inject,
+    ["subprocess", "sandbox", "sandboxPolicy", "systemPrompt"],
+    "the component waits for the subprocess provider and the executor's services instead of racing their activation",
+  );
+  pass("the component declares the dependencies the desktop bridge and its executor install on");
 
   assert.equal(chooseTerminalMode({ get: () => undefined }, "auto"), "legacy", "auto falls back to the registry stack without a controller");
   assert.equal(chooseTerminalMode({ get: () => ({}) }, "auto"), "visible", "auto chooses the sidebar stack when the controller is present");
@@ -167,12 +191,14 @@ async function compose() {
     delete globalThis.__dshTestPanelApplied;
 
     const ctx = new Context();
+    ctx.plugin(PersistedSessionDataService);
+    ctx.plugin(SessionProjectionRegistry);
+    ctx.plugin(WorkingDirectory);
     ctx.plugin(SystemPrompt);
     ctx.plugin(ToolRuntime);
     ctx.plugin(LocalSubprocessRuntime);
     ctx.plugin(LocalSandboxProvider, { workspaceRoot: process.cwd() });
     ctx.plugin(SandboxPolicy, { mode: "workspace-write", workspaceRoot: process.cwd() });
-    ctx.plugin(SessionProjectionRegistry);
     ctx.provide("loader", {
       entries: () => [{ options: { name: "@deepseek-ai/dsh-api-terminal-controller" }, disabled: false }],
     });
@@ -232,6 +258,12 @@ if (process.platform === "win32") {
   };
   let fiber;
   try {
+    ctx.plugin(PersistedSessionDataService);
+    ctx.plugin(SessionProjectionRegistry);
+    ctx.plugin(SystemPrompt);
+    ctx.plugin(LocalSandboxProvider, { workspaceRoot: process.cwd() });
+    ctx.plugin(SandboxPolicy, { mode: "workspace-write", workspaceRoot: process.cwd() });
+    await settle();
     fiber = ctx.plugin(component, {
       mode: "compat",
       runInBackground: true,
